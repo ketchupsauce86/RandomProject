@@ -1,6 +1,6 @@
 # RandomProject
 
-## Geometry_Dash.html
+## Geometry Dash (`index.html`)
 
 A single-file web build of Geometry Dash, with a small `progress-guard` script
 added at the end of the page:
@@ -19,5 +19,5 @@ added at the end of the page:
   ship fire, death effects and the Mechanic's items. New players start with it
   all unlocked too.
 
-Open the file in a browser; the game data still streams from the pinned
+Open `index.html` in a browser; the game data still streams from the pinned
 `web-ports/geometry-dash` commit named in the page's `<base href>`.
