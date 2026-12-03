@@ -25,6 +25,10 @@
  *    spider, swing, jetpack), both colour sets, trails, ship fire, death
  *    effects and the Mechanic's animation items are unlocked, by writing the
  *    game's own unlock keys into the save each time it is loaded.
+ *
+ * 5. Only one copy of the game plays at a time, across tabs and embeds, and
+ *    progress follows you into a new tab and back (see "one copy playing at
+ *    a time" at the end of this part).
  */
 (function () {
   "use strict";
@@ -78,89 +82,225 @@
     });
   }
 
-  // -------------------------------------------------------------- IndexedDB
+  // ------------------------------------------------ stored copies (kit)
+  // Everything that reads or writes the stored copies lives in storageKit, a
+  // self-contained function. The "playing in another tab" page (built from
+  // its source text further down) uses the very same code, so both always
+  // agree on the storage format.
 
-  var dbPromise = null;
+  function storageKit(C) {
+    "use strict";
+    var warn = function () { try { console.warn.apply(console, ["[progress]"].concat([].slice.call(arguments))); } catch (e) {} };
 
-  function openDB() {
-    if (dbPromise) return dbPromise;
-    dbPromise = new Promise(function (resolve, reject) {
-      var req = indexedDB.open(DB_NAME, 1);
-      req.onupgradeneeded = function () {
-        if (!req.result.objectStoreNames.contains(STORE)) req.result.createObjectStore(STORE);
-      };
-      req.onsuccess = function () {
-        var db = req.result;
-        db.onversionchange = db.onclose = function () { try { db.close(); } catch (e) {} dbPromise = null; };
-        resolve(db);
-      };
-      req.onerror = function () { reject(req.error); };
-      req.onblocked = function () { warn("waiting for the save database"); };
-    });
-    dbPromise.catch(function () { dbPromise = null; });
-    return dbPromise;
-  }
+    function baseName(name) { return String(name).replace(/\\/g, "/").split("/").pop(); }
+    function toBytes(v) {
+      if (v instanceof Uint8Array) return v;
+      if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+      return new Uint8Array(v);
+    }
+    function bytesToLatin1(u8) {
+      var out = "";
+      for (var i = 0; i < u8.length; i += 0x8000) out += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+      return out;
+    }
+    function latin1ToBytes(s) {
+      var u8 = new Uint8Array(s.length);
+      for (var i = 0; i < s.length; i++) u8[i] = s.charCodeAt(i) & 0xff;
+      return u8;
+    }
+    function isSave(name) { return /\.dat$/i.test(name); }
 
-  function idbReadAll() {
-    return openDB().then(function (db) {
-      return new Promise(function (resolve, reject) {
-        var files = {}, times = {};
-        var tx = db.transaction(STORE, "readonly");
-        var cur = tx.objectStore(STORE).openCursor();
-        cur.onsuccess = function () {
-          var c = cur.result;
-          if (!c) return;
-          var key = String(c.key);
-          if (key.indexOf(META_PREFIX) === 0) times[key.slice(META_PREFIX.length)] = Number(c.value) || 0;
-          else if (c.value != null) files[baseName(key)] = toBytes(c.value);
-          c.continue();
+    // ---- IndexedDB (one shared connection per database)
+    var conns = {};
+    function openDB(dbName) {
+      if (conns[dbName]) return conns[dbName];
+      var p = new Promise(function (resolve, reject) {
+        var req = indexedDB.open(dbName, 1);
+        req.onupgradeneeded = function () {
+          if (!req.result.objectStoreNames.contains(C.store)) req.result.createObjectStore(C.store);
         };
-        tx.oncomplete = function () { resolve({ files: files, times: times }); };
-        tx.onerror = tx.onabort = function () { reject(tx.error || new Error("read failed")); };
+        req.onsuccess = function () {
+          var db = req.result;
+          db.onversionchange = db.onclose = function () { try { db.close(); } catch (e) {} conns[dbName] = null; };
+          resolve(db);
+        };
+        req.onerror = function () { reject(req.error); };
+        req.onblocked = function () { warn("waiting for the save database"); };
       });
-    });
-  }
-
-  function idbWrite(name, bytes, time) {
-    return openDB().then(function (db) {
-      return new Promise(function (resolve, reject) {
-        var tx = db.transaction(STORE, "readwrite");
-        var store = tx.objectStore(STORE);
-        store.put(bytes, "AppData/" + name);   // same key the original build used
-        store.put(time, META_PREFIX + name);
-        tx.oncomplete = function () { resolve(); };
-        tx.onerror = tx.onabort = function () { reject(tx.error || new Error("write failed")); };
-      });
-    });
-  }
-
-  // ------------------------------------------------------- localStorage copy
-
-  function lsWrite(name, bytes, time) {
-    try {
-      if (bytes.length > LS_MAX_BYTES) { localStorage.removeItem(LS_PREFIX + name); return; }
-      localStorage.setItem(LS_PREFIX + name, JSON.stringify({ t: time, d: bytesToLatin1(bytes) }));
-    } catch (e) {
-      warn("localStorage copy skipped for " + name + ": " + e);
+      conns[dbName] = p;
+      p.catch(function () { conns[dbName] = null; });
+      return p;
     }
-  }
+    function reset() { conns = {}; }
 
-  function lsReadAll() {
-    var out = {};
-    try {
-      for (var i = 0; i < localStorage.length; i++) {
-        var key = localStorage.key(i);
-        if (!key || key.indexOf(LS_PREFIX) !== 0) continue;
-        try {
-          var rec = JSON.parse(localStorage.getItem(key));
-          if (rec && typeof rec.d === "string") out[key.slice(LS_PREFIX.length)] = { bytes: latin1ToBytes(rec.d), time: Number(rec.t) || 0 };
-        } catch (e) {}
+    function idbReadAll() {
+      return openDB(C.db).then(function (db) {
+        return new Promise(function (resolve, reject) {
+          var files = {}, times = {};
+          var tx = db.transaction(C.store, "readonly");
+          var cur = tx.objectStore(C.store).openCursor();
+          cur.onsuccess = function () {
+            var c = cur.result;
+            if (!c) return;
+            var key = String(c.key);
+            if (key.indexOf(C.meta) === 0) times[key.slice(C.meta.length)] = Number(c.value) || 0;
+            else if (c.value != null) files[baseName(key)] = toBytes(c.value);
+            c.continue();
+          };
+          tx.oncomplete = function () { resolve({ files: files, times: times }); };
+          tx.onerror = tx.onabort = function () { reject(tx.error || new Error("read failed")); };
+        });
+      });
+    }
+
+    // One save file's stored IndexedDB copy, or null.
+    function idbReadOne(name) {
+      return openDB(C.db).then(function (db) {
+        return new Promise(function (resolve, reject) {
+          var out = {};
+          var tx = db.transaction(C.store, "readonly");
+          var st = tx.objectStore(C.store);
+          st.get("AppData/" + name).onsuccess = function (e) { out.bytes = e.target.result; };
+          st.get(C.meta + name).onsuccess = function (e) { out.time = Number(e.target.result) || 0; };
+          tx.oncomplete = function () { resolve(out.bytes != null ? { bytes: toBytes(out.bytes), time: out.time || 0 } : null); };
+          tx.onerror = tx.onabort = function () { reject(tx.error || new Error("read failed")); };
+        });
+      });
+    }
+
+    function idbWrite(name, bytes, time) {
+      return openDB(C.db).then(function (db) {
+        return new Promise(function (resolve, reject) {
+          var tx = db.transaction(C.store, "readwrite");
+          var store = tx.objectStore(C.store);
+          store.put(bytes, "AppData/" + name);   // same key the original build used
+          store.put(time, C.meta + name);
+          tx.oncomplete = function () { resolve(); };
+          tx.onerror = tx.onabort = function () { reject(tx.error || new Error("write failed")); };
+        });
+      });
+    }
+
+    // ---- localStorage copy (synchronous, survives an instant tab close)
+    function lsWrite(name, bytes, time) {
+      try {
+        if (bytes.length > C.lsMax) { localStorage.removeItem(C.lsPrefix + name); return; }
+        localStorage.setItem(C.lsPrefix + name, JSON.stringify({ t: time, d: bytesToLatin1(bytes) }));
+      } catch (e) {
+        warn("localStorage copy skipped for " + name + ": " + e);
       }
-    } catch (e) {
-      warn("localStorage unavailable: " + e);
     }
-    return out;
+    function lsParse(raw) {
+      try {
+        var rec = JSON.parse(raw);
+        if (rec && typeof rec.d === "string") return { bytes: latin1ToBytes(rec.d), time: Number(rec.t) || 0 };
+      } catch (e) {}
+      return null;
+    }
+    function lsReadAll() {
+      var out = {};
+      try {
+        for (var i = 0; i < localStorage.length; i++) {
+          var key = localStorage.key(i);
+          if (!key || key.indexOf(C.lsPrefix) !== 0) continue;
+          var rec = lsParse(localStorage.getItem(key));
+          if (rec) out[key.slice(C.lsPrefix.length)] = rec;
+        }
+      } catch (e) {
+        warn("localStorage unavailable: " + e);
+      }
+      return out;
+    }
+    function lsReadOne(name) {
+      try { return lsParse(localStorage.getItem(C.lsPrefix + name)); } catch (e) { return null; }
+    }
+
+    // ---- writing both copies, in order
+    var chain = Promise.resolve();
+    function write(name, bytes, time) {
+      lsWrite(name, bytes, time);
+      chain = chain.then(function () {
+        return idbWrite(name, bytes, time).catch(function (e) {
+          warn("IndexedDB write failed, retrying: " + e);
+          reset();
+          return idbWrite(name, bytes, time);
+        });
+      }).catch(function (e) { warn("IndexedDB save failed for " + name + " (localStorage copy kept): " + e); });
+      return chain;
+    }
+    function idle() { return chain; }
+
+    // ---- the newest stored copy of each save file (for handing to another tab)
+    function newestSaves() {
+      return idbReadAll().catch(function () { return { files: {}, times: {} }; }).then(function (idb) {
+        var out = {};
+        var offer = function (n, bytes, time) {
+          if (isSave(n) && bytes && (!out[n] || time > out[n].time)) out[n] = { bytes: bytes, time: time };
+        };
+        Object.keys(idb.files).forEach(function (n) { offer(n, idb.files[n], idb.times[n] || 0); });
+        var ls = lsReadAll();
+        Object.keys(ls).forEach(function (n) { offer(n, ls[n].bytes, ls[n].time); });
+        return out;
+      });
+    }
+    function newestOne(name) {
+      return idbReadOne(name).catch(function () { return null; }).then(function (a) {
+        var b = lsReadOne(name);
+        if (!a) return b;
+        if (!b) return a;
+        return b.time > a.time ? b : a;
+      });
+    }
+
+    // ---- backups: a save that is about to be replaced by a different
+    // player's save is kept here (one per player id and file), never deleted.
+    function backup(udid, name, bytes, time) {
+      return openDB(C.backupDb).then(function (db) {
+        return new Promise(function (resolve, reject) {
+          var tx = db.transaction(C.store, "readwrite");
+          tx.objectStore(C.store).put({ bytes: bytes, time: time, keptAt: Date.now() }, (udid || "unknown") + ":" + name);
+          tx.oncomplete = function () { resolve(); };
+          tx.onerror = tx.onabort = function () { reject(tx.error || new Error("backup failed")); };
+        });
+      }).catch(function (e) { warn("could not back up " + name + ": " + e); });
+    }
+
+    // ---- mirroring: store a save made by the copy playing in another tab
+    // (newer copies only; a different player's save is backed up first).
+    var knownUdid = C.udid || null;
+    function mirror(name, bytes, time, udid) {
+      if (!isSave(name) || !bytes) return chain;
+      bytes = toBytes(bytes);
+      chain = chain.then(function () {
+        return newestOne(name).then(function (cur) {
+          if (cur && cur.time > time) return;   // what we have is newer
+          var step = Promise.resolve();
+          if (cur && name === C.manager && udid && knownUdid && udid !== knownUdid) {
+            step = backup(knownUdid, name, cur.bytes, cur.time);
+          }
+          if (name === C.manager && udid) knownUdid = udid;
+          return step.then(function () {
+            lsWrite(name, bytes, time);
+            return idbWrite(name, bytes, time);
+          });
+        });
+      }).catch(function (e) { warn("could not store the save from your other tab: " + e); });
+      return chain;
+    }
+
+    return {
+      idbReadAll: idbReadAll, lsReadAll: lsReadAll, lsWrite: lsWrite, idbWrite: idbWrite,
+      write: write, idle: idle, reset: reset, newestSaves: newestSaves, mirror: mirror,
+      backup: backup, toBytes: toBytes
+    };
   }
+
+  var KIT_CONFIG = {
+    db: DB_NAME, store: STORE, meta: META_PREFIX, lsPrefix: LS_PREFIX, lsMax: LS_MAX_BYTES,
+    backupDb: "gd_save_backups", manager: "CCGameManager.dat"
+  };
+  var K = storageKit(KIT_CONFIG);
+  var idbReadAll = K.idbReadAll, lsReadAll = K.lsReadAll;
 
   // ------------------------------------------------- save file codec (.dat)
   // The Windows build stores saves as gzip -> url-safe base64 -> XOR 11.
@@ -304,14 +444,31 @@
       return c !== chosen && !sameBytes(c.bytes, chosen.bytes);
     });
     if (!stale) return;
-    var bytes = chosen.bytes, time = chosen.time || Date.now();
-    lsWrite(name, bytes, time);
-    writeChain = writeChain.then(function () { return idbWrite(name, bytes, time); })
-      .then(function () { log("repaired the stored copies of " + name); })
-      .catch(function (e) { warn("could not repair the stored copy of " + name + ": " + e); });
+    K.write(name, chosen.bytes, chosen.time || Date.now()).then(function () { log("repaired the stored copies of " + name); });
   }
 
-  async function restoreProgress() {
+  var MANAGER = "CCGameManager.dat";
+  var currentUdid = null;   // player id of the save this copy is playing
+
+  function udidOf(xml) {
+    var m = /<k>playerUDID<\/k><s>([^<]*)<\/s>/.exec(xml || "");
+    return m ? m[1] : null;
+  }
+
+  // A rough "how much has been played" score: stars first, then attempts.
+  function progressOf(xml) {
+    var m = /<k>GS_value<\/k><d>([\s\S]*?)<\/d>/.exec(xml || "");
+    if (!m) return 0;
+    var stat = function (k) {
+      var r = new RegExp("<k>" + k + "</k><s>(-?\\d+)</s>").exec(m[1]);
+      return r ? Number(r[1]) : 0;
+    };
+    return stat(6) * 1000000 + stat(2);
+  }
+
+  // extra: saves handed over by the copy in the tab that opened this one,
+  // { name: { bytes, time } }, or null.
+  async function restoreProgress(extra) {
     var idb = { files: {}, times: {} };
     try {
       idb = await withTimeout(idbReadAll(), 8000);
@@ -328,26 +485,80 @@
       (byName[n] = byName[n] || []).push({ bytes: ls[n].bytes, time: ls[n].time, src: "localStorage" });
     });
 
+    var theirs = {};
+    if (extra) Object.keys(extra).forEach(function (n) {
+      var f = extra[n];
+      if (f && f.bytes && /\.dat$/i.test(n)) theirs[n] = { bytes: K.toBytes(f.bytes), time: Number(f.time) || 0, src: "your other tab" };
+    });
+
+    var names = Object.keys(byName);
+    Object.keys(theirs).forEach(function (n) { if (names.indexOf(n) < 0) names.push(n); });
+    names.sort(function (a, b) { return (b === MANAGER) - (a === MANAGER); });   // the main save first
+
     var canCodec = typeof DecompressionStream === "function" && typeof CompressionStream === "function";
     var hadManager = false;
+    // When the other tab's save belongs to a different player, the main
+    // save's choice decides the other files too.
+    var follow = null, ownUdid = null, theirUdid = null;
 
-    for (var name in byName) {
+    for (var i = 0; i < names.length; i++) {
+      var name = names[i];
+      var own = byName[name] || [];
+      var t = theirs[name] || null;
       // Any stored copy at all means this is not a new player, whatever happens below.
-      if (name === "CCGameManager.dat") hadManager = true;
+      if (name === MANAGER && (own.length || t)) hadManager = true;
+      var isDat = canCodec && /\.dat$/i.test(name);
       var pick = null;
       try {
-        pick = canCodec && /\.dat$/i.test(name)
-          ? await pickNewestReadable(byName[name])
-          : { cand: byName[name].sort(function (a, b) { return b.time - a.time; })[0], xml: null };
+        if (own.length) {
+          pick = isDat
+            ? await pickNewestReadable(own)
+            : { cand: own.sort(function (a, b) { return b.time - a.time; })[0], xml: null };
+        }
+        if (t && isDat) {
+          var txml = null;
+          try { txml = await decodeSave(t.bytes); } catch (e) { warn("ignoring unreadable save from your other tab (" + e.message + ")"); }
+          if (txml) {
+            var useTheirs;
+            if (!pick || !pick.xml) {
+              useTheirs = true;
+            } else if (name === MANAGER) {
+              ownUdid = udidOf(pick.xml);
+              theirUdid = udidOf(txml);
+              if (!ownUdid || !theirUdid || ownUdid === theirUdid) {
+                useTheirs = t.time > pick.cand.time;   // same player: newest wins
+              } else {
+                // Two different players' saves: keep the one with more progress
+                // (a brand-new save never replaces real progress), back up the other.
+                var po = progressOf(pick.xml), pt = progressOf(txml);
+                useTheirs = pt !== po ? pt > po : t.time > pick.cand.time;
+                follow = useTheirs ? "theirs" : "own";
+                var lost = useTheirs ? pick.cand : t;
+                K.backup(useTheirs ? ownUdid : theirUdid, name, lost.bytes, lost.time);
+                log("two different players' saves met; kept the one with more progress (" +
+                  (useTheirs ? "from your other tab" : "this tab's") + ") and backed up the other");
+              }
+            } else if (follow) {
+              useTheirs = follow === "theirs";
+              var lost2 = useTheirs ? pick.cand : t;
+              K.backup(useTheirs ? ownUdid : theirUdid, name, lost2.bytes, lost2.time);
+            } else {
+              useTheirs = t.time > pick.cand.time;
+            }
+            if (useTheirs) pick = { cand: t, xml: txml };
+          }
+        }
+        if (!pick) continue;
         lastStored[name] = pick.cand.bytes;
         writeGameFile(name, pick.cand.bytes);
         log("restored " + name + " (" + pick.cand.bytes.length + " bytes, from " + pick.cand.src + ")");
-        if (/\.dat$/i.test(name)) repairCopies(name, byName[name], pick.cand);
+        if (/\.dat$/i.test(name)) repairCopies(name, pick.cand === t ? own.concat([t]) : own, pick.cand);
       } catch (e) {
         warn("could not restore " + name + ": " + e);
         continue;
       }
-      if (name === "CCGameManager.dat" && pick.xml) {
+      if (name === MANAGER && pick.xml) {
+        currentUdid = udidOf(pick.xml);
         try {
           writeGameFile(name, await encodeSave(addUnlocks(pick.xml)));
         } catch (e) {
@@ -358,7 +569,8 @@
 
     if (!hadManager && canCodec) {
       try {
-        writeGameFile("CCGameManager.dat", await encodeSave(addUnlocks(FRESH_SAVE.replace("{{UDID}}", newPlayerId()))));
+        currentUdid = newPlayerId();
+        writeGameFile(MANAGER, await encodeSave(addUnlocks(FRESH_SAVE.replace("{{UDID}}", currentUdid))));
         log("new player: starting with everything unlocked");
       } catch (e) {
         warn("could not prepare the new-player save: " + e);
@@ -367,27 +579,28 @@
   }
 
   // The loader calls restoreSaves() by name right before booting the game.
+  // Other copies of the game get the chance to save and step aside first.
   window.restoreSaves = function () {
-    return restoreProgress().catch(function (e) { warn("restore problem (game will still start): " + e); });
+    return takeOver().catch(function (e) { warn("could not reach other tabs: " + e); return null; })
+      .then(function (extra) { return restoreProgress(extra); })
+      .catch(function (e) { warn("restore problem (game will still start): " + e); });
   };
 
   // ------------------------------------------------------------- persisting
 
-  var writeChain = Promise.resolve();
+  var retired = false;              // set once another copy has taken over
+  var persistCalls = 0, lastPersistAt = 0;
 
   function persist(fullName, bytes) {
+    persistCalls++;
+    lastPersistAt = Date.now();
+    if (retired) return;            // another copy is playing now; don't overwrite its progress
     var name = baseName(fullName);
     if (sameBytes(lastStored[name], bytes)) return;
     lastStored[name] = bytes;
     var time = Date.now();
-    lsWrite(name, bytes, time);   // synchronous, survives an instant tab close
-    writeChain = writeChain.then(function () {
-      return idbWrite(name, bytes, time).catch(function (e) {
-        warn("IndexedDB write failed, retrying: " + e);
-        dbPromise = null;
-        return idbWrite(name, bytes, time);
-      });
-    }).catch(function (e) { warn("IndexedDB save failed for " + name + " (localStorage copy kept): " + e); });
+    K.write(name, bytes, time);     // localStorage now, then IndexedDB
+    if (/\.dat$/i.test(name)) sendToPeers({ type: "save", name: name, bytes: bytes, time: time, udid: currentUdid });
   }
 
   function readCString(heap, ptr) {
@@ -474,6 +687,306 @@
   }
   window.addEventListener("pointerdown", askPersist, { once: true, capture: true, passive: true });
   window.addEventListener("keydown", askPersist, { once: true, capture: true, passive: true });
+
+  // ------------------------------------------- one copy playing at a time
+  /*
+   * Two copies of the game running at once (a second tab, or the new
+   * about:blank tab) would each save their own state over the other's. And a
+   * page embedded in another site (e.g. Google Sites) gets storage of its own,
+   * separate from the same page opened directly or in a new tab.
+   *
+   * So only one copy plays at a time:
+   * - A copy that starts asks the others to save and step aside first:
+   *   copies sharing its storage through a BroadcastChannel, and the copy
+   *   in the tab that opened it (if any) directly, which also hands over its
+   *   saves. Older copies turn into a small "playing in another tab" page.
+   * - While the new tab plays, its saves are sent back to the page that
+   *   opened it, so that page has the same progress when you return to it.
+   * - "Play here instead" on that page asks the other tab to save and step
+   *   aside, then starts the game again with the newest progress.
+   * If two copies still end up playing at once, the one started last wins.
+   */
+  var START = Date.now() + Math.random();
+  var ORIGIN = location.origin;
+  var TARGET = /^https?:/.test(ORIGIN) ? ORIGIN : "*";
+  var CHANNEL = "gd-one-copy";
+  var isChild = window.name === "gd-tab" || window.name === "gd-tab-fs";   // set by the new-tab button
+  var GAME_URL = location.href.split("#")[0];
+  var peers = [];   // copies in other tabs reachable by postMessage
+
+  function alive(w) { try { return !!w && !w.closed; } catch (e) { return false; } }
+  function addPeer(w) { if (w && w !== window && peers.indexOf(w) < 0) peers.push(w); }
+  function openerPeer() {
+    if (!isChild) return null;
+    try { return alive(window.top.opener) ? window.top.opener : null; } catch (e) { return null; }
+  }
+  function post(w, m) {
+    m.gd = 1; m.from = START; m.state = retired ? "retired" : "active";
+    try { w.postMessage(m, TARGET); } catch (e) {}
+  }
+  function sendToPeers(m) {
+    addPeer(openerPeer());
+    peers.forEach(function (w) { if (alive(w)) post(w, Object.assign({}, m)); });
+  }
+
+  var bc = null;
+  try { bc = new BroadcastChannel(CHANNEL); } catch (e) {}
+  function bcPost(m) {
+    if (!bc) return;
+    m.gd = 1; m.from = START;
+    try { bc.postMessage(m); } catch (e) {}
+  }
+
+  // Ask the engine to save now and wait until it is written (or maxMs passes).
+  function flushSaves(maxMs) {
+    return new Promise(function (resolve) {
+      var t0 = Date.now(), before = persistCalls;
+      var canSave = !retired && !!(window.__gdGameStarted && Module._gd_request_save);
+      if (canSave) {
+        try { lastRequest = t0; Module._gd_request_save(); } catch (e) { canSave = false; }
+      }
+      (function check() {
+        var now = Date.now();
+        var saved = !canSave || (persistCalls > before && now - lastPersistAt > 250);
+        if (saved || now - t0 > maxMs) K.idle().then(resolve, resolve);
+        else setTimeout(check, 50);
+      })();
+    });
+  }
+
+  var handing = null;
+  function handOff() {   // save, then stop saving: another copy takes over
+    if (!handing) handing = flushSaves(5000).then(function () { retired = true; });
+    return handing;
+  }
+  var leaving = false;
+  function leaveSoon() {
+    if (leaving) return;
+    leaving = true;
+    setTimeout(showPlaceholder, 120);   // let the last messages go out first
+  }
+
+  function sendLatest(w) {
+    return K.newestSaves().then(function (files) {
+      Object.keys(files).forEach(function (n) {
+        post(w, { type: "save", name: n, bytes: files[n].bytes, time: files[n].time, udid: currentUdid });
+      });
+    });
+  }
+
+  // Both copies playing (e.g. the page that opened a tab was reloaded):
+  // the one started last keeps playing, the other saves and steps aside.
+  function resolveClash(src, m) {
+    if (m.from < START) post(src, { type: "yield" });
+    else handOff().then(leaveSoon);
+  }
+
+  window.addEventListener("message", function (e) {
+    var m = e.data;
+    if (!m || m.gd !== 1 || e.origin !== ORIGIN || !e.source || e.source === window) return;
+    var src = e.source;
+    switch (m.type) {
+      case "hello":   // a newer copy in another tab is starting and wants this copy's progress
+        if (m.from < START) return;
+        addPeer(src);
+        post(src, { type: "ack" });
+        handOff().then(K.newestSaves).then(function (files) {
+          post(src, { type: "saves", files: files });
+          leaveSoon();
+        });
+        break;
+      case "yield":   // the other tab wants to play: save, send the progress over, step aside
+        addPeer(src);
+        handOff().then(function () { return sendLatest(src); }).then(function () {
+          post(src, { type: "yielded" });
+          leaveSoon();
+        });
+        break;
+      case "save":
+        addPeer(src);
+        if (retired) K.mirror(m.name, m.bytes, m.time, m.udid);
+        else if (m.state === "active") resolveClash(src, m);
+        break;
+      case "ping":
+        addPeer(src);
+        if (!retired && m.state === "active") resolveClash(src, m);
+        else post(src, { type: "pong" });
+        break;
+    }
+  });
+
+  if (bc) bc.onmessage = function (e) {
+    var m = e.data;
+    // A newer copy sharing this storage is starting: save first, then step aside.
+    if (!m || m.gd !== 1 || m.type !== "hello" || !(m.from > START)) return;
+    bcPost({ type: "ack", to: m.from });
+    handOff().then(function () {
+      bcPost({ type: "done", to: m.from });
+      leaveSoon();
+    });
+  };
+
+  // Before restoring: let other copies save and step aside, and take the
+  // saves of the copy in the tab that opened this one.
+  function takeOver() {
+    var jobs = [], extra = null;
+    if (bc) jobs.push(waitForSameStorage());
+    var op = openerPeer();
+    if (op) {
+      addPeer(op);
+      jobs.push(askForSaves(op).then(function (files) { extra = files; }));
+    }
+    return Promise.all(jobs).then(function () { return extra; });
+  }
+
+  function waitForSameStorage() {
+    return new Promise(function (resolve) {
+      var acks = 0, dones = 0, over = false;
+      var finish = function () { if (!over) { over = true; bc.removeEventListener("message", on); resolve(); } };
+      var on = function (e) {
+        var m = e.data;
+        if (!m || m.gd !== 1 || m.to !== START) return;
+        if (m.type === "ack") acks++;
+        else if (m.type === "done" && ++dones >= acks) finish();
+      };
+      bc.addEventListener("message", on);
+      bcPost({ type: "hello" });
+      setTimeout(function () { if (!acks) finish(); }, 300);   // nobody else here
+      setTimeout(finish, 7000);
+    });
+  }
+
+  function askForSaves(w) {
+    return new Promise(function (resolve) {
+      var acked = false, over = false;
+      var finish = function (v) { if (!over) { over = true; window.removeEventListener("message", on); resolve(v || null); } };
+      var on = function (e) {
+        var m = e.data;
+        if (!m || m.gd !== 1 || e.source !== w) return;
+        if (m.type === "ack") acked = true;
+        else if (m.type === "saves") finish(m.files);
+      };
+      window.addEventListener("message", on);
+      post(w, { type: "hello" });
+      setTimeout(function () { if (!acked) finish(null); }, 1000);   // not our game any more
+      setTimeout(finish, 8000);
+    });
+  }
+
+  // The new tab checks in regularly, so the page that opened it can reach it
+  // (and so two copies playing at once notice each other).
+  if (isChild) setInterval(function () {
+    var op = openerPeer();
+    if (op && !retired && window.__gdGameStarted) post(op, { type: "ping" });
+  }, 3000);
+
+  // ---- the "playing in another tab" page
+  // It replaces this page (freeing the game's memory), keeps storing the
+  // other tab's saves, and offers "Play here instead".
+
+  function placeholderMain(C, kitFactory) {
+    "use strict";
+    var K = kitFactory(C.kit);
+    var ME = Date.now() + Math.random();
+    var peers = [], waiters = [];
+    var mirroring = true, leaving = false;
+    var $ = function (id) { return document.getElementById(id); };
+    function alive(w) { try { return !!w && !w.closed; } catch (e) { return false; } }
+    function addPeer(w) { if (w && w !== window && peers.indexOf(w) < 0) peers.push(w); }
+    function post(w, m) {
+      m.gd = 1; m.from = ME; m.state = "retired";
+      try { w.postMessage(m, C.target); } catch (e) {}
+    }
+    if (C.isChild) { try { addPeer(window.top.opener); } catch (e) {} }
+
+    window.addEventListener("message", function (e) {
+      var m = e.data;
+      if (!m || m.gd !== 1 || e.origin !== C.origin || !e.source || e.source === window) return;
+      addPeer(e.source);
+      if (m.type === "hello") {
+        post(e.source, { type: "ack" });
+        K.idle().then(K.newestSaves).then(function (files) { post(e.source, { type: "saves", files: files }); });
+      } else if (m.type === "save") {
+        if (mirroring) K.mirror(m.name, m.bytes, m.time, m.udid);
+      } else if (m.type === "ping") {
+        post(e.source, { type: "pong" });
+      } else if (m.type === "yield") {
+        post(e.source, { type: "yielded" });
+      } else if (m.type === "yielded") {
+        waiters.forEach(function (f) { f(e.source); });
+      }
+    });
+
+    // A newer copy that shares this storage started: it owns the saves now.
+    try {
+      new BroadcastChannel(C.channel).onmessage = function (e) {
+        if (e.data && e.data.gd === 1 && e.data.type === "hello") mirroring = false;
+      };
+    } catch (e) {}
+
+    function playHere() {
+      if (leaving) return;
+      leaving = true;
+      $("b").disabled = true;
+      var go = function () { K.idle().then(function () { location.replace(C.gameUrl); }); };
+      var live = peers.filter(alive);
+      if (!live.length) return go();
+      $("s").textContent = "Saving your game in the other tab…";
+      var left = live.length, done = false;
+      var finish = function () { if (!done) { done = true; go(); } };
+      waiters.push(function (src) { if (live.indexOf(src) >= 0 && --left <= 0) finish(); });
+      live.forEach(function (w) { post(w, { type: "yield" }); });
+      setTimeout(finish, 6000);
+    }
+    $("b").addEventListener("click", playHere);
+
+    setInterval(function () {
+      if (leaving || !peers.length || peers.some(alive)) return;
+      $("t").textContent = "The other tab was closed";
+      $("d").textContent = "You can keep playing here.";
+      $("b").textContent = "▶ Continue playing";
+    }, 1000);
+  }
+
+  var PLACEHOLDER_HTML =
+    '<!doctype html><html lang="en"><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Geometry Dash</title><style>' +
+    ':root{color-scheme:dark}html,body{margin:0;height:100%}' +
+    'body{display:grid;place-items:center;padding:16px;box-sizing:border-box;' +
+    'background:radial-gradient(120% 120% at 50% 0%,#1d3d8f 0%,#0b1533 55%,#050914 100%);' +
+    'color:#f2f5ff;font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}' +
+    '.card{width:100%;max-width:420px;box-sizing:border-box;text-align:center;padding:28px 24px;border-radius:18px;' +
+    'background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.14);box-shadow:0 20px 60px rgba(0,0,0,.45)}' +
+    '.icon{display:block;width:52px;height:52px;margin:0 auto 12px;color:#8fd8ff}' +
+    'h1{font-size:20px;line-height:1.3;margin:0 0 6px}p{margin:0 0 18px;color:#c9d3f5}' +
+    'button{font-family:inherit;font-size:16px;font-weight:700;min-height:44px;padding:0 22px;border:0;border-radius:12px;' +
+    'background:#4cd964;color:#06260f;cursor:pointer}button:hover{filter:brightness(1.08)}' +
+    'button:focus-visible{outline:3px solid #9fe3ff;outline-offset:3px}button:disabled{opacity:.7;cursor:progress}' +
+    '.status{margin-top:12px;min-height:1.5em;font-size:14px;color:#9fb0e6}' +
+    '</style></head><body><main class="card">' +
+    '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<rect x="3" y="7" width="13" height="13" rx="2"/><path d="M8 7V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-3"/></svg>' +
+    '<h1 id="t">Playing in another tab</h1>' +
+    '<p id="d">Your game moved to another tab. Only one copy plays at a time, so your progress stays safe.</p>' +
+    '<button id="b" type="button">▶ Play here instead</button>' +
+    '<div class="status" id="s" role="status" aria-live="polite"></div>' +
+    '</main><script>__SCRIPT__<\/script></body></html>';
+
+  function showPlaceholder() {
+    var cfg = {
+      kit: Object.assign({}, KIT_CONFIG, { udid: currentUdid }),
+      origin: ORIGIN, target: TARGET, channel: CHANNEL, gameUrl: GAME_URL, isChild: isChild
+    };
+    var script = "(" + placeholderMain.toString() + ")(" +
+      JSON.stringify(cfg).replace(/</g, "\\u003c") + ", " + storageKit.toString() + ");";
+    var html = PLACEHOLDER_HTML.replace("__SCRIPT__", function () { return script; });
+    try {
+      location.replace(URL.createObjectURL(new Blob([html], { type: "text/html" })));
+    } catch (e) {
+      warn("could not switch to the placeholder page: " + e);
+      try { document.open(); document.write(html); document.close(); } catch (x) {}
+    }
+  }
 })();
 
 /*
@@ -707,5 +1220,216 @@
     if (lastResponse) return lastResponse;
     throw lastError || new TypeError("Failed to fetch");
   };
+})();
+
+/*
+ * Game toolbar: Fullscreen and New tab.
+ *
+ * A small pull-tab at the top centre opens a toolbar (hover near it, or tap
+ * it). It stays out of the way while you play and never passes its clicks,
+ * taps or key presses on to the game.
+ *
+ * - Fullscreen: fills the whole screen. Pages embedded in some sites (Google
+ *   Sites is one) are not allowed to go fullscreen; there it opens the game
+ *   in its own tab instead, which goes fullscreen on your first click.
+ * - New tab: opens the game in a new about:blank tab. The saves go with it
+ *   (see "one copy playing at a time" above).
+ */
+(function () {
+  "use strict";
+  if (typeof Module === "undefined") return;
+  var TAB = "gd-tab", TAB_FS = "gd-tab-fs";
+  var isChild = window.name === TAB || window.name === TAB_FS;
+  var framed = (function () { try { return window.self !== window.top; } catch (e) { return true; } })();
+  var GAME_URL = location.href.split("#")[0];
+
+  var style = document.createElement("style");
+  style.id = "gd-tools-style";
+  style.textContent =
+    '#gd-tools{position:fixed;top:0;left:50%;transform:translateX(-50%);z-index:1000000;' +
+    'font:600 13px/1 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#fff;' +
+    '-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}' +
+    '#gd-tools .handle{display:block;width:76px;height:22px;margin:0;padding:6px 0 0;border:0;background:none;cursor:pointer;touch-action:manipulation}' +
+    '#gd-tools .handle::before{content:"";display:block;width:44px;height:5px;margin:0 auto;border-radius:3px;' +
+    'background:rgba(255,255,255,.6);box-shadow:0 0 0 1px rgba(0,0,0,.45),0 1px 4px rgba(0,0,0,.4)}' +
+    '#gd-tools .handle:hover::before{background:#fff}' +
+    '#gd-tools .bar{position:absolute;top:0;left:50%;display:flex;gap:6px;padding:6px;white-space:nowrap;' +
+    'background:rgba(12,16,34,.88);border:1px solid rgba(255,255,255,.16);border-top:0;border-radius:0 0 14px 14px;' +
+    'box-shadow:0 8px 24px rgba(0,0,0,.4);transform:translate(-50%,-110%);opacity:0;visibility:hidden;' +
+    'transition:transform .18s ease,opacity .18s ease,visibility 0s linear .18s}' +
+    '#gd-tools.open .bar{transform:translate(-50%,0);opacity:1;visibility:visible;transition:transform .18s ease,opacity .18s ease}' +
+    '#gd-tools.open .handle{visibility:hidden}' +
+    '#gd-tools .act{display:inline-flex;align-items:center;gap:7px;height:36px;padding:0 13px;border-radius:10px;' +
+    'border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.1);color:#fff;font:inherit;cursor:pointer;touch-action:manipulation}' +
+    '#gd-tools .act:hover{background:rgba(255,255,255,.2)}' +
+    '#gd-tools .act:focus-visible,#gd-tools .handle:focus-visible{outline:2px solid #8fd8ff;outline-offset:2px}' +
+    '#gd-tools svg{width:18px;height:18px;flex:none}' +
+    '#gd-toast{position:fixed;left:50%;bottom:24px;z-index:1000001;box-sizing:border-box;width:max-content;' +
+    'max-width:min(560px,calc(100vw - 32px));padding:12px 16px;border-radius:12px;background:rgba(12,16,34,.92);' +
+    'border:1px solid rgba(255,255,255,.16);box-shadow:0 8px 24px rgba(0,0,0,.4);color:#fff;text-align:center;' +
+    'font:500 14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;pointer-events:none;' +
+    'opacity:0;transform:translate(-50%,12px);transition:opacity .2s ease,transform .2s ease}' +
+    '#gd-toast.show{opacity:1;transform:translate(-50%,0)}' +
+    '@media (prefers-reduced-motion:reduce){#gd-tools .bar,#gd-tools.open .bar,#gd-toast{transition:none}}';
+  document.head.appendChild(style);
+
+  var SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">';
+  var ICON_FS = SVG + '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>';
+  var ICON_FS_EXIT = SVG + '<path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg>';
+  var ICON_TAB = SVG + '<path d="M14 4h6v6M20 4l-8 8M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>';
+
+  var tools = document.createElement("div");
+  tools.id = "gd-tools";
+  tools.innerHTML =
+    '<button type="button" class="handle" data-act="show" aria-label="Show game options" title="Game options"></button>' +
+    '<div class="bar" role="toolbar" aria-label="Game options">' +
+    '<button type="button" class="act" data-act="fullscreen"><span class="ic"></span><span class="lbl"></span></button>' +
+    (isChild ? "" : '<button type="button" class="act" data-act="newtab" title="Open the game in a new about:blank tab">' +
+      ICON_TAB + '<span class="lbl">New tab</span></button>') +
+    '</div>';
+  document.body.appendChild(tools);
+
+  var toast = document.createElement("div");
+  toast.id = "gd-toast";
+  toast.setAttribute("role", "status");
+  toast.setAttribute("aria-live", "polite");
+  document.body.appendChild(toast);
+  var toastTimer = 0;
+  function say(text, ms) {
+    toast.textContent = text;
+    toast.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toast.classList.remove("show"); }, ms || 5000);
+  }
+
+  // ---- showing and hiding the toolbar
+  var closeTimer = 0, hovering = false;
+  function show() { clearTimeout(closeTimer); tools.classList.add("open"); }
+  function hideSoon(ms) {
+    clearTimeout(closeTimer);
+    closeTimer = setTimeout(function () {
+      if (!hovering && !tools.contains(document.activeElement)) tools.classList.remove("open");
+    }, ms || 1600);
+  }
+  tools.addEventListener("mouseenter", function () { hovering = true; show(); });
+  tools.addEventListener("mouseleave", function () { hovering = false; hideSoon(); });
+  tools.addEventListener("focusin", show);
+  tools.addEventListener("focusout", function () { hideSoon(); });
+  window.addEventListener("mousemove", function (e) {
+    if (e.clientY < 44 && Math.abs(e.clientX - window.innerWidth / 2) < 180) { show(); if (!hovering) hideSoon(2200); }
+  }, { passive: true });
+
+  // Show it briefly once the game has loaded, so people know it is there.
+  var loadWatch = setInterval(function () {
+    var lt = document.getElementById("loading-text");
+    if (lt && !lt.hidden && lt.style.display !== "none") return;
+    clearInterval(loadWatch);
+    show();
+    hideSoon(3500);
+  }, 500);
+
+  // ---- fullscreen
+  var fsBtn = tools.querySelector('[data-act="fullscreen"]');
+  function isFullscreen() { return !!(document.fullscreenElement || document.webkitFullscreenElement); }
+  function paintFullscreen() {
+    var on = isFullscreen();
+    fsBtn.querySelector(".ic").innerHTML = on ? ICON_FS_EXIT : ICON_FS;
+    fsBtn.querySelector(".lbl").textContent = on ? "Exit fullscreen" : "Fullscreen";
+    fsBtn.title = on ? "Leave fullscreen (Esc)" : "Play in fullscreen";
+  }
+  document.addEventListener("fullscreenchange", paintFullscreen);
+  document.addEventListener("webkitfullscreenchange", paintFullscreen);
+  paintFullscreen();
+
+  // Returns false (synchronously) when this page may not go fullscreen.
+  function enterFullscreen() {
+    var el = document.documentElement;
+    var req = el.requestFullscreen || el.webkitRequestFullscreen;
+    if (!req || !(document.fullscreenEnabled || document.webkitFullscreenEnabled)) return false;
+    try {
+      var p = req.call(el);
+      if (p && typeof p.catch === "function") p.catch(function () {
+        say("The browser didn't allow fullscreen just then. Try the button again.");
+      });
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+  function exitFullscreen() {
+    var ex = document.exitFullscreen || document.webkitExitFullscreen;
+    try { var p = ex && ex.call(document); if (p && p.catch) p.catch(function () {}); } catch (e) {}
+  }
+  function toggleFullscreen() {
+    if (isFullscreen()) return exitFullscreen();
+    if (enterFullscreen()) return;
+    if (framed && !isChild) openTab(true);   // e.g. Google Sites blocks fullscreen for embedded pages
+    else say("Fullscreen isn't available in this browser.");
+  }
+
+  // A tab opened by the fullscreen button goes fullscreen on the first click
+  // or key press (browsers only allow it right after you interact).
+  if (window.name === TAB_FS) {
+    var armed = true;
+    var goFull = function (e) {
+      if (!armed || (e.target && tools.contains(e.target))) return;
+      armed = false;
+      enterFullscreen();
+    };
+    window.addEventListener("pointerup", goFull, true);
+    window.addEventListener("keydown", goFull, true);
+    setTimeout(function () { say("Click or tap anywhere in the game to go fullscreen.", 7000); }, 800);
+  }
+
+  // ---- new about:blank tab
+  function openTab(fullscreen) {
+    var w = null;
+    try { w = window.open("about:blank", "_blank"); } catch (e) {}
+    if (!w) {
+      say("Your browser blocked the new tab. Allow pop-ups for this site, then try again.", 7000);
+      return false;
+    }
+    try {
+      var d = w.document;
+      d.open();
+      d.write('<!doctype html><html><head><meta charset="utf-8">' +
+        '<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">' +
+        '<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000}' +
+        'iframe{display:block;border:0;width:100%;height:100%}</style></head><body></body></html>');
+      d.close();
+      var f = d.createElement("iframe");
+      f.name = fullscreen ? TAB_FS : TAB;   // tells the game copy inside that it is the new tab
+      f.allow = "fullscreen; autoplay; gamepad; clipboard-write";
+      f.setAttribute("allowfullscreen", "");
+      f.src = GAME_URL;
+      d.body.appendChild(f);
+      try { f.focus(); } catch (e) {}
+    } catch (e) {
+      try { w.location.href = GAME_URL; } catch (x) {}   // couldn't write into it: just load the game there
+    }
+    return true;
+  }
+
+  // ---- keep the toolbar's input away from the game
+  // The game listens on the whole window, so the toolbar claims its own events
+  // first (this runs before the game registers its listeners) and handles
+  // clicks itself.
+  ["pointerdown", "pointerup", "mousedown", "mouseup", "touchstart", "touchend", "touchmove",
+    "dblclick", "contextmenu", "wheel", "keydown", "keyup", "keypress"].forEach(function (type) {
+    window.addEventListener(type, function (e) {
+      if (e.target && e.target.nodeType === 1 && tools.contains(e.target)) e.stopImmediatePropagation();
+    }, { capture: true, passive: true });
+  });
+  window.addEventListener("click", function (e) {
+    if (!e.target || e.target.nodeType !== 1 || !tools.contains(e.target)) return;
+    e.stopImmediatePropagation();
+    var b = e.target.closest("[data-act]");
+    if (!b) return;
+    var act = b.getAttribute("data-act");
+    try { b.blur(); } catch (x) {}   // keys go back to the game, not this button
+    if (act === "show") { show(); hideSoon(4000); }
+    else if (act === "fullscreen") toggleFullscreen();
+    else if (act === "newtab") openTab(false);
+  }, true);
 })();
 </script></body></html>
