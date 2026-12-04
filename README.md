@@ -12,8 +12,10 @@ added at the end of the page:
   localStorage copy that is written instantly, so closing the tab mid-save,
   a broken copy, or an unavailable database no longer loses anything. The newest
   readable copy is used on start-up.
-- **Saves happen more often:** every few seconds during a pause in input, and
-  whenever you switch tabs, close the page or move the pointer off it.
+- **Saves happen at the right moments:** in menus and the pause menu shortly
+  after you stop clicking (if anything changed), and whenever you switch tabs,
+  close the page or move the pointer off it. Never in the middle of a level:
+  see "Smoother play" below.
 - **Everything is unlocked:** every icon for every gamemode (cube, ship, ball,
   UFO, wave, robot, spider, swing, jetpack), both colour sets and glow, trails,
   ship fire, death effects and the Mechanic's items. New players start with it
@@ -50,6 +52,35 @@ account: the official server answers "-1" (refused) to the score upload and
 quest requests when no account is logged in. Logging in to an account in the
 game's settings may make them work (not tested here). Note that the login, like
 everything online here, passes through the third-party relay servers.
+
+### Smoother play
+
+Two things made levels lag, and both are fixed:
+
+- **Saves froze the game mid-level.** A save makes the engine rebuild and
+  compress the whole save file (several MB once you've played a while), which
+  froze the game for about half a second, and saves were requested every few
+  seconds, even during a level. Saves now wait for the menus or the pause
+  menu, and are skipped when nothing has changed. The game tells a level from
+  a menu by its music: menus loop their music, a level plays its song once
+  (and pauses it briefly after each death, which doesn't count as the pause
+  menu).
+- **The picture was always drawn at 1920×1080**, then shrunk to fit the window,
+  with an extra full-screen copy every frame. It is now drawn at the size it is
+  actually shown at (window size times the screen's pixel density, never more
+  than 1920×1080), without the extra copy. In a small window or a Google Sites
+  embed this is several times less work for the graphics chip, with no visible
+  difference.
+
+If the game still runs slowly (below about 50 frames per second for a few
+seconds), it draws the picture a step smaller, down to half size, and keeps
+that only if it actually helped. Once things run smoothly for a while, it tries
+a step bigger again. The size that works is remembered on each device (in
+localStorage as `gdRenderQuality`).
+
+In testing on a slow software renderer, a level in a 1920×1080 window went from
+about 38 to 59 frames per second, and a 960×540 window from about 41–48 to a
+steady 60, with no freezes from saving during play.
 
 ### Toolbar: Fullscreen and New tab
 
