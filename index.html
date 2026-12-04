@@ -16,8 +16,9 @@
  *    decodes cleanly wins, so a broken copy falls back to the other one, and
  *    a storage failure can no longer stop the game from booting.
  *
- * 3. Saves are requested more often (every few seconds while you are not
- *    mid-input, at most 20 s apart) and whenever you leave: tab hidden or
+ * 3. Saves are requested more often: in menus and the pause menu after a
+ *    short pause in input (never while a level is being played, since a
+ *    save briefly freezes the game), and whenever you leave: tab hidden or
  *    closed, window blurred, or the pointer heading for the tab bar.
  *    Persistent storage is requested so the browser will not evict it.
  *
@@ -638,39 +639,101 @@
 
   // ---------------------------------------------------------- when to save
 
-  var lastInput = 0, lastRequest = 0;
-  var IDLE_MS = 1200, MIN_GAP_MS = 2500, MAX_WAIT_MS = 20000;
+  /*
+   * A save is expensive: the engine rebuilds, compresses and encodes the whole
+   * save file (several MB for a well-used save) in one go, which freezes the
+   * game for a moment. So saves wait for moments when a freeze can't hurt:
+   * never while a level is being played, only after something may have
+   * changed (any input since the last save), and only after a short pause in
+   * input. Leaving the page (tab hidden, closed or frozen, window blurred)
+   * still saves at once.
+   *
+   * Whether a level is being played comes from the music: menus play looping
+   * music, a level plays its song once (and pauses it in the pause menu).
+   */
+  var lastInput = 0, lastRequest = 0, dirty = false, lastPlayingAt = 0, pausedSince = 0;
+  var IDLE_MS = 1500, MIN_GAP_MS = 8000, SONG_MIN_MS = 20000, LEVEL_LINGER_MS = 30000, PAUSE_MENU_MS = 3000;
+  var PRACTICE_SONG = /stayinsideme/i;   // practice mode's music loops but is in a level
 
-  function markInput() { lastInput = Date.now(); }
-  ["keydown", "keyup", "mousedown", "mouseup", "touchstart", "touchend"].forEach(function (t) {
+  // "playing" (a level's song is playing), "paused" (a level's song is
+  // paused), "menu" (menu music) or "unknown" (no music: muted, between
+  // songs, or a level whose song has ended).
+  function playState() {
+    var A = Module.__gdAudio;
+    if (!A || !A.channels) return "unknown";
+    var playing = false, paused = false, menu = false;
+    for (var id in A.channels) {
+      var c = A.channels[id];
+      if (!c || c.ended) continue;
+      var s = A.sounds && A.sounds[c.sound];
+      if (!s || !(s.len >= SONG_MIN_MS)) continue;   // sound effects are short
+      var held = !!(c.paused || c.pausedByGroup);
+      if (c.loop && !PRACTICE_SONG.test(s.name || "")) { if (!held) menu = true; }
+      else if (held) paused = true;
+      else playing = true;
+    }
+    var state = playing ? "playing" : paused ? "paused" : menu ? "menu" : "unknown";
+    var now = Date.now();
+    if (state === "playing") lastPlayingAt = now;
+    if (state !== "paused") pausedSince = 0;
+    else if (!pausedSince) pausedSince = now;
+    return state;
+  }
+  // A level counts as in progress while its song plays, while the song is
+  // only briefly paused (the game pauses it for a moment after each death),
+  // and for a while after it stops unless menu music says otherwise
+  // (restarts, levels longer than their song).
+  function inLevel() {
+    var s = playState(), now = Date.now();
+    return s === "playing" ||
+      (s === "paused" && now - pausedSince < PAUSE_MENU_MS) ||
+      (s === "unknown" && now - lastPlayingAt < LEVEL_LINGER_MS);
+  }
+  window.__gdPlayState = playState;
+
+  function markInput() { lastInput = Date.now(); dirty = true; }
+  ["keydown", "keyup", "mousedown", "mouseup", "touchstart", "touchend", "pointerdown", "wheel"].forEach(function (t) {
     window.addEventListener(t, markInput, { capture: true, passive: true });
   });
 
-  // reason: "tick" (timer, waits for a pause in input), "hint" (pointer left
-  // the page or window lost focus), "exit" (tab hidden, closed or frozen).
-  function saveNow(reason) {
+  // reason: "tick" (timer), "hint" (pointer left the page or window lost
+  // focus), "exit" (tab hidden, closed or frozen).
+  function saveNow(reason, edge) {
     if (!window.__gdGameStarted || !Module._gd_request_save) return;
     var now = Date.now();
-    var gap = reason === "exit" ? 300 : MIN_GAP_MS;
-    if (now - lastRequest < gap) return;
-    // Wait for a pause in input so a save never hitches a jump, unless overdue.
-    if (reason === "tick" && now - lastInput < IDLE_MS && now - lastRequest < MAX_WAIT_MS) return;
+    if (reason === "exit") {
+      if (now - lastRequest < 300) return;
+    } else {
+      if (!dirty) return;                                  // nothing new to save
+      if (reason === "tick") {
+        if (now - lastRequest < MIN_GAP_MS) return;
+        if (now - lastInput < IDLE_MS) return;             // still clicking around
+        if (inLevel()) return;                             // never mid-level
+      } else if (now - lastRequest < 1000) {
+        return;
+      } else if (edge !== "blur" && inLevel() && edge !== "top") {
+        return;                                            // pointer wandered off while playing
+      }
+    }
     lastRequest = now;
-    try { Module._gd_request_save(); } catch (e) { warn("save request failed: " + e); }
+    dirty = false;
+    try { Module._gd_request_save(); } catch (e) { dirty = true; warn("save request failed: " + e); }
   }
 
   // The loader's 10 s timer calls requestSave() by name; route it here too.
   window.requestSave = function () { saveNow("tick"); };
-  setInterval(function () { saveNow("tick"); }, 4000);
+  setInterval(function () { saveNow("tick"); }, 2000);
 
   var onExit = function () { saveNow("exit"); };
-  var onHint = function () { saveNow("hint"); };
   document.addEventListener("visibilitychange", function () { if (document.hidden) onExit(); });
   window.addEventListener("pagehide", onExit);
   window.addEventListener("beforeunload", onExit);
   document.addEventListener("freeze", onExit);
-  window.addEventListener("blur", onHint);
-  document.documentElement.addEventListener("mouseleave", onHint);
+  window.addEventListener("blur", function () { saveNow("hint", "blur"); });
+  // Leaving through the top edge usually means heading for the tab bar.
+  document.documentElement.addEventListener("mouseleave", function (e) {
+    saveNow("hint", e && e.clientY <= 2 ? "top" : "side");
+  });
 
   // Ask the browser to keep this site's storage even when disk space is low.
   var askedPersist = false;
@@ -1431,5 +1494,178 @@
     else if (act === "fullscreen") toggleFullscreen();
     else if (act === "newtab") openTab(false);
   }, true);
+})();
+
+/*
+ * Smoother rendering.
+ *
+ * The engine always drew a 1920x1080 picture, which the page then shrank to
+ * fit the window, and asked the browser to keep every finished frame
+ * (preserveDrawingBuffer), which costs a full-screen copy per frame. On a
+ * small window, an embed, or a laptop or Chromebook graphics chip, that was
+ * most of each frame's work.
+ *
+ * - The picture is drawn at the size it is shown at (window size times the
+ *   screen's pixel density, never more than 1920x1080). The engine still
+ *   works in 1920x1080 coordinates; only its drawing to the screen is scaled.
+ * - The browser may discard each frame once shown, and the picture is opaque.
+ * - If a level still runs slowly, the picture is drawn a step smaller (down to
+ *   half size), and that is kept only if it actually helped. Once a level runs
+ *   smoothly for a while, a step bigger is tried again. The size that works is
+ *   remembered on this device.
+ */
+(function () {
+  "use strict";
+  if (typeof HTMLCanvasElement === "undefined") return;
+
+  var MIN_QUALITY = 0.5, STEP = 0.8;
+  var SLOW_FPS = 50, SMOOTH_FPS = 55;
+  var SLOW_SECONDS = 3, SMOOTH_SECONDS = 15, TRIAL_SECONDS = 4;
+  var Q_KEY = "gdRenderQuality";
+
+  var quality = 1;
+  try {
+    var stored = parseFloat(localStorage.getItem(Q_KEY));
+    if (stored >= MIN_QUALITY && stored <= 1) quality = stored;
+  } catch (e) {}
+
+  var realGetContext = HTMLCanvasElement.prototype.getContext;
+  HTMLCanvasElement.prototype.getContext = function (type, attrs) {
+    var game = this.id === "canvas" && /webgl/i.test(String(type)) && !this.__gdSmooth;
+    if (game) attrs = Object.assign({}, attrs || {}, { preserveDrawingBuffer: false, alpha: false });
+    var gl = realGetContext.call(this, type, attrs);
+    if (game && gl) {
+      this.__gdSmooth = true;
+      try { scaleOutput(this, gl); } catch (e) { console.warn("[smooth] could not scale the picture: " + e); }
+    }
+    return gl;
+  };
+
+  function scaleOutput(canvas, gl) {
+    var LW = canvas.width, LH = canvas.height;   // the engine's coordinates
+    var R = Math.round;
+    var vp = [0, 0, LW, LH], sc = [0, 0, LW, LH];
+    var onScreen = true, kx = 1, ky = 1, want = null, wantSince = 0;
+    var viewport = gl.viewport.bind(gl), scissor = gl.scissor.bind(gl);
+    var bindFramebuffer = gl.bindFramebuffer.bind(gl), getParameter = gl.getParameter.bind(gl);
+    var clear = gl.clear.bind(gl);
+    var VIEWPORT = gl.VIEWPORT, SCISSOR_BOX = gl.SCISSOR_BOX, READ_FRAMEBUFFER = gl.READ_FRAMEBUFFER;
+
+    // Boxes are given in engine coordinates; only drawing to the screen
+    // (not to the engine's own off-screen textures) is scaled.
+    function put(set, b) {
+      var x = onScreen ? kx : 1, y = onScreen ? ky : 1;
+      set(R(b[0] * x), R(b[1] * y), R(b[2] * x), R(b[3] * y));
+    }
+    gl.viewport = function (x, y, w, h) { vp = [x, y, w, h]; put(viewport, vp); };
+    gl.scissor = function (x, y, w, h) { sc = [x, y, w, h]; put(scissor, sc); };
+    gl.bindFramebuffer = function (target, fb) {
+      bindFramebuffer(target, fb);
+      if (target === READ_FRAMEBUFFER) return;
+      if (!fb !== onScreen) { onScreen = !fb; put(viewport, vp); put(scissor, sc); }
+    };
+    gl.getParameter = function (p) {
+      if (p === VIEWPORT) return new Int32Array(vp);
+      if (p === SCISSOR_BOX) return new Int32Array(sc);
+      return getParameter(p);
+    };
+    // Resizing the canvas blanks it, so a new size is applied just as the
+    // engine starts drawing a frame (its clear of the screen).
+    function apply() {
+      if (!want) return;
+      canvas.width = want[0];
+      canvas.height = want[1];
+      kx = want[0] / LW;
+      ky = want[1] / LH;
+      want = null;
+      put(viewport, vp);
+      put(scissor, sc);
+    }
+    gl.clear = function (mask) {
+      if (want && onScreen) apply();
+      return clear(mask);
+    };
+
+    function refresh() {
+      var r = canvas.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+      if (!(r.width > 0 && r.height > 0)) return;
+      var w = Math.max(16, R(Math.min(LW, r.width * dpr) * quality));
+      var h = Math.max(16, R(Math.min(LH, r.height * dpr) * quality));
+      if (w === canvas.width && h === canvas.height) { want = null; return; }
+      if (!want) wantSince = Date.now();
+      want = [w, h];
+    }
+    window.addEventListener("resize", refresh);
+    document.addEventListener("fullscreenchange", refresh);
+    refresh();
+    apply();   // nothing has been drawn yet
+
+    function setQuality(q) {
+      quality = q;
+      try { localStorage.setItem(Q_KEY, String(q)); } catch (e) {}
+      refresh();
+    }
+
+    // Adjust the picture size while a level plays.
+    var floor = MIN_QUALITY, ceiling = 1, slow = [], smooth = 0, trial = null;
+    var lastFrames = -1, lastTime = 0, last = null, lastState = "";
+    var round2 = function (x) { return Math.round(x * 100) / 100; };
+    var average = function (a) { var s = 0; for (var i = 0; i < a.length; i++) s += a[i]; return a.length ? s / a.length : 0; };
+    setInterval(function () {
+      if (want && Date.now() - wantSince > 1000) apply();   // engine is not drawing; apply anyway
+      var started = window.__gdGameStarted && typeof Module !== "undefined" && Module._gd_frames_get;
+      if (document.hidden || !started) { lastFrames = -1; slow = []; smooth = 0; trial = null; return; }
+      var f = Number(Module._gd_frames_get()), t = performance.now();
+      var fps = lastFrames < 0 ? -1 : (f - lastFrames) * 1000 / Math.max(1, t - lastTime);
+      lastFrames = f; lastTime = t;
+      // Seconds in a level and in menus count; deaths (song briefly paused),
+      // loading and the pause menu are skipped. Switching between a level
+      // and the menus starts the count over.
+      var state = window.__gdPlayState ? window.__gdPlayState() : "unknown";
+      last = { fps: Math.round(fps), state: state, slow: slow.length, smooth: smooth, trial: !!trial, floor: floor, ceiling: ceiling };
+      if (state !== "playing" && state !== "menu") return;
+      if (state !== lastState) { lastState = state; slow = []; smooth = 0; }
+      if (fps < 0) return;
+
+      if (trial) {   // judging the last change (skip its first second)
+        if (++trial.seen > 1) trial.samples.push(fps);
+        if (trial.samples.length < TRIAL_SECONDS - 1) return;
+        var after = average(trial.samples);
+        if (trial.down && after < trial.before * 1.08) {
+          floor = trial.from;      // smaller did not help: the picture is not the bottleneck
+          setQuality(trial.from);
+        } else if (!trial.down && after < SLOW_FPS) {
+          ceiling = trial.from;    // bigger was too much
+          setQuality(trial.from);
+        }
+        trial = null; slow = []; smooth = 0;
+        return;
+      }
+      if (fps < SLOW_FPS) {
+        smooth = 0;
+        slow.push(fps);
+        if (slow.length >= SLOW_SECONDS && quality > floor + 0.001) {
+          trial = { down: true, from: quality, before: average(slow), seen: 0, samples: [] };
+          setQuality(Math.max(floor, MIN_QUALITY, round2(quality * STEP)));
+        }
+        if (slow.length >= SLOW_SECONDS) slow = [];
+      } else {
+        slow = [];
+        if (fps >= SMOOTH_FPS && ++smooth >= SMOOTH_SECONDS && quality < ceiling - 0.001) {
+          trial = { down: false, from: quality, before: fps, seen: 0, samples: [] };
+          setQuality(Math.min(ceiling, round2(quality / STEP)));
+          smooth = 0;
+        } else if (fps < SMOOTH_FPS) {
+          smooth = 0;
+        }
+      }
+    }, 1000);
+
+    window.__gdSmooth = {
+      size: function () { return [canvas.width, canvas.height]; },
+      quality: function () { return quality; },
+      last: function () { return last; }
+    };
+  }
 })();
 </script></body></html>
