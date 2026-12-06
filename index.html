@@ -132,6 +132,8 @@ html,body{height:100%;margin:0;overflow:hidden;background:var(--night);color:var
 .btn2{font-family:var(--display);font-size:22px;color:var(--text);background:rgba(255,255,255,.1);border:2px solid rgba(255,255,255,.5);border-radius:10px;padding:10px 22px 6px;cursor:pointer;transform:skewX(-6deg)}
 .btn2:hover{background:rgba(255,255,255,.2)}
 .btn2:focus-visible{outline:3px solid var(--sun);outline-offset:3px}
+.gdbtn{display:block;margin-top:12px;text-align:center;text-decoration:none;font-size:20px;color:#1a0b45;background:linear-gradient(90deg,#ffd23f,#5cf0ff);border-color:#fff}
+.gdbtn:hover{background:linear-gradient(90deg,#ffe27a,#8af5ff)}
 #err{color:#ffb3bd;font-size:16px;margin-top:12px}
 @media (max-width:700px){#map{width:120px;height:120px}.slot{width:48px;height:48px}.slot .nm,.slot .sb{display:none}#vitals{width:40vw}}
 @media (prefers-reduced-motion:reduce){.btn,.slot{transition:none}}
@@ -475,6 +477,7 @@ html,body{height:100%;margin:0;overflow:hidden;background:var(--night);color:var
         <span class="modetxt"><span class="modename" id="modeName">Zero-G Box</span><span class="modemeta" id="modeMeta"><b>101</b> players</span></span>
       </div>
       <button class="btn play" id="playBtn">Enter the box</button>
+      <a class="btn2 gdbtn" id="gdBtn" href="geometry-dash.html">Play Geometry Dash</a>
       <div id="err"></div>
     </section>
     <aside class="drawer panel" id="controlsDrawer" hidden aria-label="Controls and settings">
